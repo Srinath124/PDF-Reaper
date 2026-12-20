@@ -27,7 +27,7 @@ import subprocess
 import time
 import urllib.request
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 # ──────────────────────────────────────────────────────────────
 #  PATHS & CONSTANTS
@@ -52,6 +52,9 @@ DAYS_IN_MONTH = {
     1: 31, 2: 29, 3: 31, 4: 30, 5: 31,  6: 30,
     7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31,
 }
+
+# [A-Z]{4} + a real DDMM date; avoids accepting noise from hashcat output.
+PASSWORD_RE = re.compile(r"^[A-Z]{4}(0[1-9]|[12][0-9]|3[01])(0[1-9]|1[0-2])$")
 
 
 # ──────────────────────────────────────────────────────────────
@@ -91,8 +94,11 @@ def die(msg: str) -> None:
 def detect_gpu() -> bool:
     """Return True if an NVIDIA GPU is available via nvidia-smi."""
     section("STAGE 1 · GPU DETECTION")
-    rc, out, _ = run_cmd("nvidia-smi --query-gpu=name,driver_version,memory.total "
-                         "--format=csv,noheader,nounits")
+    rc, out, _ = run_cmd([
+        "nvidia-smi",
+        "--query-gpu=name,driver_version,memory.total",
+        "--format=csv,noheader,nounits",
+    ])
     if rc != 0 or not out.strip():
         warn("NVIDIA GPU not found — will use CPU (slower but still works)")
         return False
@@ -118,7 +124,7 @@ def detect_gpu() -> bool:
 def verify_hashcat() -> None:
     """Confirm hashcat binary is accessible; print install help if not."""
     section("STAGE 2 · HASHCAT VERIFICATION")
-    rc, out, _ = run_cmd(f'"{HASHCAT_BIN}" --version')
+    rc, out, _ = run_cmd([HASHCAT_BIN, "--version"])
     if rc != 0:
         die(
             "Hashcat not found.\n\n"
@@ -159,13 +165,13 @@ def extract_hash(pdf_path: Path) -> str:
     info(f"File : {pdf_path}")
     ensure_pdf2john()
 
-    cmd = f'"{sys.executable}" "{PDF2JOHN_PATH}" "{pdf_path}"'
+    cmd = [sys.executable, str(PDF2JOHN_PATH), str(pdf_path)]
     rc, out, stderr = run_cmd(cmd)
 
     if rc != 0 or not out.strip():
         die(
             f"Hash extraction failed.\n"
-            f"  Command : {cmd}\n"
+            f"  Command : {' '.join(cmd)}\n"
             f"  Stderr  : {stderr or 'no output'}\n\n"
             f"  Common causes:\n"
             f"    • PDF is not password-protected\n"
@@ -196,27 +202,35 @@ def extract_hash(pdf_path: Path) -> str:
 # ──────────────────────────────────────────────────────────────
 def detect_hash_mode(hash_str: str) -> int:
     """
-    Map $pdf$<version>*<revision>*… to the correct Hashcat mode.
-      10400  PDF 1.1–1.3   MD5 + RC4-40
-      10500  PDF 1.4–1.6   MD5 + RC4-128
-      10600  PDF 1.7 L3    SHA-256 + AES-256
-      10700  PDF 1.7 L8+   SHA-256/512 + AES-256
+    Map $pdf$<V>*<R>*<bits>*… to the correct Hashcat mode.
+
+    Hashcat's PDF modules accept these exact profiles:
+      10400  V=1/2, R=2, 40-bit   PDF 1.1–1.3 (RC4-40)
+      10500  V=2/R=3 or V=4/R=4, 128-bit   PDF 1.4–1.6 (RC4-128)
+      10600  V=5, R=5, 256-bit   PDF 1.7 L3 (AES-256)
+      10700  V=5, R=6, 256-bit   PDF 1.7 L8+ (AES-256)
     """
     section("STAGE 4 · HASH MODE DETECTION")
-    m = re.match(r"\$pdf\$(\d+)\*(\d+)\*", hash_str)
+    m = re.match(r"\$pdf\$(\d+)\*(\d+)\*(\d+)\*", hash_str)
     if not m:
         warn("Could not parse PDF version — defaulting to mode 10500 (PDF 1.4–1.6)")
         return 10500
 
-    ver, rev = int(m.group(1)), int(m.group(2))
-    if ver <= 2:
+    ver, rev, bits = (int(part) for part in m.groups())
+    if bits == 40 and ver in (1, 2) and rev == 2:
         mode, label = 10400, "PDF 1.1–1.3 (RC4-40)"
-    elif ver == 3 or (ver == 4 and rev < 4):
+    elif bits == 128 and ((ver == 2 and rev == 3) or (ver == 4 and rev == 4)):
         mode, label = 10500, "PDF 1.4–1.6 (RC4-128)"
-    elif ver == 4 and rev == 4:
+    elif bits == 256 and ver == 5 and rev == 5:
         mode, label = 10600, "PDF 1.7 L3 (AES-256)"
-    else:
+    elif bits == 256 and ver == 5 and rev == 6:
         mode, label = 10700, "PDF 1.7 L8+ (AES-256)"
+    else:
+        warn(
+            f"Unsupported PDF profile (V={ver}, R={rev}, {bits}-bit) "
+            "— defaulting to mode 10500"
+        )
+        return 10500
 
     ok(f"PDF version : {label}")
     ok(f"Hashcat mode: {mode}")
@@ -318,6 +332,7 @@ def run_attack(hash_mode: int, num_dates: int, gpu: bool) -> Tuple[Optional[str]
 
     start = time.time()
     found: Optional[str] = None
+    proc = None
 
     try:
         proc = subprocess.Popen(
@@ -335,23 +350,17 @@ def run_attack(hash_mode: int, num_dates: int, gpu: bool) -> Tuple[Optional[str]
             if not line:
                 continue
             print(f"  {line}")
-            # Detect a cracked line: 8 chars, first 4 uppercase alpha, last 4 digits
-            stripped = line.strip()
-            if (
-                len(stripped) == 8
-                and stripped[:4].isupper()
-                and stripped[:4].isalpha()
-                and stripped[4:].isdigit()
-            ):
-                found = stripped
+            # Hashcat prints either the bare password or <hash>:<password>.
+            found = _password_from_line(line) or found
 
         proc.wait()
 
     except KeyboardInterrupt:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         warn("Attack interrupted by user.")
         return None, time.time() - start
 
@@ -361,6 +370,27 @@ def run_attack(hash_mode: int, num_dates: int, gpu: bool) -> Tuple[Optional[str]
     found = _read_pot(found)
 
     return found, elapsed
+
+
+def _valid_password(text: str) -> Optional[str]:
+    """Return text if it matches [A-Z]{4} + a real DDMM date."""
+    candidate = text.strip()
+    if not PASSWORD_RE.fullmatch(candidate):
+        return None
+    day, month = int(candidate[4:6]), int(candidate[6:8])
+    if day > DAYS_IN_MONTH[month]:
+        return None
+    return candidate
+
+
+def _password_from_line(line: str) -> Optional[str]:
+    """Extract a candidate password from a bare line or <hash>:<password>."""
+    found = _valid_password(line)
+    if found:
+        return found
+    if ":" in line:
+        return _valid_password(line.rsplit(":", 1)[-1])
+    return None
 
 
 def _read_pot(fallback: Optional[str]) -> Optional[str]:
@@ -373,10 +403,9 @@ def _read_pot(fallback: Optional[str]) -> Optional[str]:
             return fallback
         # Each line: <hash>:<password>
         for line in content.splitlines():
-            if ":" in line:
-                pw = line.rsplit(":", 1)[-1].strip()
-                if pw:
-                    return pw
+            pw = _password_from_line(line)
+            if pw:
+                return pw
     except Exception:
         pass
     return fallback
@@ -410,18 +439,23 @@ def unlock_and_save(pdf_path: Path, password: str) -> bool:
 # ──────────────────────────────────────────────────────────────
 #  HELPER: shell runner
 # ──────────────────────────────────────────────────────────────
-def run_cmd(cmd: str) -> Tuple[int, str, str]:
+def run_cmd(cmd: Sequence[str]) -> Tuple[int, str, str]:
+    """Run an argument list directly, without a shell.
+
+    Paths passed on the command line may contain spaces, quotes or shell
+    metacharacters. A list plus shell=False keeps every argument literal.
+    """
     try:
         r = subprocess.run(
-            cmd,
-            shell=True,
+            list(cmd),
+            shell=False,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
         )
         return r.returncode, r.stdout.strip(), r.stderr.strip()
-    except Exception as ex:
+    except OSError as ex:
         return 1, "", str(ex)
 
 
@@ -477,9 +511,9 @@ def main() -> int:
     if len(sys.argv) > 1:
         pdf_path = Path(sys.argv[1])
     else:
-        pdfs = list(DROP_FOLDER.glob("*.pdf")) if DROP_FOLDER.exists() else []
+        pdfs = sorted(DROP_FOLDER.glob("*.pdf")) if DROP_FOLDER.exists() else []
         if not pdfs:
-            pdfs = list(SCRIPT_DIR.glob("*.pdf"))
+            pdfs = sorted(SCRIPT_DIR.glob("*.pdf"))
         if not pdfs:
             die(
                 "No PDF file found.\n\n"

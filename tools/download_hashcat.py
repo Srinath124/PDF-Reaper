@@ -37,9 +37,17 @@ if filename.lower().endswith('.zip'):
     print('Extracting zip...')
     try:
         with ZipFile(dest, 'r') as z:
+            root = str(EXTRACT_DIR.resolve())
             for member in z.namelist():
-                target = (EXTRACT_DIR / member).resolve()
-                if not str(target).startswith(str(EXTRACT_DIR.resolve())):
+                target = str((EXTRACT_DIR / member).resolve())
+                try:
+                    # String prefix is not enough: a sibling named
+                    # "hashcat-evil" also startswith "hashcat".
+                    inside = os.path.normcase(os.path.commonpath([root, target])) == os.path.normcase(root)
+                except ValueError:
+                    # Different drives on Windows.
+                    inside = False
+                if not inside:
                     raise ValueError(f"Unsafe archive member: {member}")
             z.extractall(EXTRACT_DIR)
         print('Extraction complete to', EXTRACT_DIR)
